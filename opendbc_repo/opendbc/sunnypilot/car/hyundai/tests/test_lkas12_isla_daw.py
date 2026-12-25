@@ -228,6 +228,37 @@ class TestHyundaiLkas12IslaDaw(unittest.TestCase):
     by_addr_man = {addr: dat for addr, dat, _ in sends_manual}
     self.assertEqual(by_addr_man[0x42D].hex(), "8000000000d007fa")
 
+  def test_camera_scc_no_tester_present(self):
+    for car_model, expect_tester_present in (
+      (CAR.HYUNDAI_ELANTRA_HEV_2024, False),
+      (CAR.HYUNDAI_KONA_EV_2022, False),
+      (CAR.KIA_EV6, False),
+      (CAR.HYUNDAI_SONATA, True),
+    ):
+      with self.subTest(car_model=car_model.value):
+        fp = gen_empty_fingerprint()
+        CP = CarInterface.get_params(car_model, fp, [], True, False, False)
+        CP_SP = CarInterface.get_params_sp(CP, car_model, fp, [], True, False, False)
+        self.assertTrue(CP.openpilotLongitudinalControl)
+
+        if not expect_tester_present:
+          init_sent = []
+          CarInterface.init(CP, CP_SP, lambda *args, **kwargs: [], init_sent.extend)
+          self.assertEqual(len(init_sent), 0)
+
+        CI = CarInterface(CP, CP_SP)
+        CI.update([])
+        CC = structs.CarControl().as_reader()
+        CC_SP = structs.CarControlSP()
+        tester_present_frames = []
+        for frame in range(200):
+          _, can_sends = CI.apply(CC, CC_SP, 0)
+          if any(addr == 0x7D0 for addr, _, _ in can_sends):
+            tester_present_frames.append(frame)
+
+        expected_frames = [0, 100] if expect_tester_present else []
+        self.assertEqual(tester_present_frames, expected_frames)
+
 
 if __name__ == "__main__":
   unittest.main()
