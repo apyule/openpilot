@@ -154,3 +154,103 @@ class TestVCruiseHelper(OpenpilotTestCase):
       self.enable(float(v_ego))
       assert V_CRUISE_INITIAL <= self.v_cruise_helper.v_cruise_kph <= V_CRUISE_MAX
       assert self.v_cruise_helper.v_cruise_initialized
+
+  def test_cluster_offset_set_and_increments(self):
+    """
+    Asserts vCruiseCluster tracks integer dash set speed while physical vCruise
+    subtracts the filtered (vEgoCluster - vEgo) offset.
+    """
+    self.reset_cruise_speed_state()
+    CS_init = car.CarState(
+      vEgo=57.0 * CV.KPH_TO_MS,
+      vEgoCluster=60.0 * CV.KPH_TO_MS,
+      cruiseState={"available": True},
+    )
+    self.v_cruise_helper.initialize_v_cruise(CS_init, V_CRUISE_INITIAL)
+    assert self.v_cruise_helper.v_cruise_cluster_kph == 60.0
+    self.assertAlmostEqual(self.v_cruise_helper.v_cruise_kph, 57.0, places=2)
+
+    # Short +1 km/h press steps cluster speed 60 -> 61 and physical target 57 -> 58
+    for pressed in (True, False):
+      CS = car.CarState(
+        vEgo=57.0 * CV.KPH_TO_MS,
+        vEgoCluster=60.0 * CV.KPH_TO_MS,
+        cruiseState={"available": True},
+        buttonEvents=[ButtonEvent(type=ButtonType.accelCruise, pressed=pressed)],
+      )
+      self.v_cruise_helper.update_v_cruise(CS, enabled=True, is_metric=True)
+    assert self.v_cruise_helper.v_cruise_cluster_kph == 61.0
+    self.assertAlmostEqual(self.v_cruise_helper.v_cruise_kph, 58.0, places=2)
+
+    # Gas-override SET at 70 km/h cluster (67 km/h physical) clips cluster target to 70
+    for pressed in (True, False):
+      CS = car.CarState(
+        vEgo=67.0 * CV.KPH_TO_MS,
+        vEgoCluster=70.0 * CV.KPH_TO_MS,
+        gasPressed=True,
+        cruiseState={"available": True},
+        buttonEvents=[ButtonEvent(type=ButtonType.decelCruise, pressed=pressed)],
+      )
+      self.v_cruise_helper.update_v_cruise(CS, enabled=True, is_metric=True)
+    assert self.v_cruise_helper.v_cruise_cluster_kph == 70.0
+    self.assertAlmostEqual(self.v_cruise_helper.v_cruise_kph, 67.0, places=2)
+
+  def test_cluster_offset_cold_start_and_min_speed_floor(self):
+    """
+    Asserts engaging from standstill starts at 0 offset, seeds immediately upon passing
+    18 km/h (5 m/s), and allows physical vCruise below v_cruise_min (30) when MAX is 30.
+    """
+    helper = VCruiseHelper(car.CarParams(pcmCruise=False), custom.CarParamsSP(pcmCruiseSpeed=False))
+    CS_stop = car.CarState(vEgo=0.0, vEgoCluster=0.0, standstill=True, cruiseState={"available": True})
+    helper.initialize_v_cruise(CS_stop, 60)
+    assert helper.v_cruise_cluster_kph == 60.0
+    assert helper.v_cruise_kph == 60.0  # unseeded at standstill
+
+    # Passing 20 km/h (> 5 m/s) with +3 km/h cluster offset seeds immediately
+    CS_moving = car.CarState(
+      vEgo=20.0 * CV.KPH_TO_MS,
+      vEgoCluster=23.0 * CV.KPH_TO_MS,
+      standstill=False,
+      cruiseState={"available": True},
+    )
+    helper.update_v_cruise(CS_moving, enabled=True, is_metric=True)
+    assert helper.v_cruise_cluster_kph == 60.0
+    self.assertAlmostEqual(helper.v_cruise_kph, 57.0, places=2)
+
+    # Stepping down to minimum cluster set speed (30 km/h) allows physical 27.0 km/h
+    helper.v_cruise_cluster_kph = 31.0
+    for pressed in (True, False):
+      CS = car.CarState(
+        vEgo=28.0 * CV.KPH_TO_MS,
+        vEgoCluster=31.0 * CV.KPH_TO_MS,
+        cruiseState={"available": True},
+        buttonEvents=[ButtonEvent(type=ButtonType.decelCruise, pressed=pressed)],
+      )
+      helper.update_v_cruise(CS, enabled=True, is_metric=True)
+    assert helper.v_cruise_cluster_kph == 30.0
+    self.assertAlmostEqual(helper.v_cruise_kph, 27.0, places=2)
+
+  def test_sla_non_pcm_updates_cluster_set_speed(self):
+    """
+    Asserts Speed Limit Assist on non-PCM cars updates vCruiseCluster to the posted
+    limit while physical vCruise is offset below it by (vEgoCluster - vEgo).
+    """
+    self.reset_cruise_speed_state()
+    CS = car.CarState(
+      vEgo=77.0 * CV.KPH_TO_MS,
+      vEgoCluster=80.0 * CV.KPH_TO_MS,
+      cruiseState={"available": True},
+    )
+    self.v_cruise_helper.initialize_v_cruise(CS, V_CRUISE_INITIAL)
+    assert self.v_cruise_helper.v_cruise_cluster_kph == 80.0
+    self.assertAlmostEqual(self.v_cruise_helper.v_cruise_kph, 77.0, places=2)
+
+    lp_sp = custom.LongitudinalPlanSP.new_message()
+    lp_sp.speedLimit.resolver.speedLimitValid = True
+    lp_sp.speedLimit.resolver.speedLimitFinalLast = 60.0 * CV.KPH_TO_MS
+    lp_sp.speedLimit.assist.state = custom.LongitudinalPlanSP.SpeedLimit.AssistState.active
+
+    self.v_cruise_helper.update_speed_limit_assist(is_metric=True, LP_SP=lp_sp)
+    self.v_cruise_helper.update_v_cruise(CS, enabled=True, is_metric=True)
+    assert self.v_cruise_helper.v_cruise_cluster_kph == 60.0
+    self.assertAlmostEqual(self.v_cruise_helper.v_cruise_kph, 57.0, places=2)
