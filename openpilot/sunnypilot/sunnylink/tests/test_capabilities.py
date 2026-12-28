@@ -14,13 +14,16 @@ from __future__ import annotations
 
 
 from openpilot.sunnypilot.sunnylink.capabilities import (
+  CAMERA_SCC_LKAS12_FLAG,
   CAPABILITY_DEFAULTS,
   CAPABILITY_FIELDS,
   CAPABILITY_LABELS,
   CAR_CAPABILITY_FIELDS,
   PROTOCOL_VERSION,
+  _resolve_brand_capabilities,
   generate_capabilities,
 )
+from openpilot.cereal import custom
 from openpilot.common.test import OpenpilotTestCase
 
 
@@ -70,6 +73,9 @@ class TestOpaquePerBrandFlags(OpenpilotTestCase):
   def test_hyundai_alpha_long_available_field_present(self):
     assert "hyundai_alpha_long_available" in CAPABILITY_FIELDS
 
+  def test_hyundai_isla_daw_available_field_present(self):
+    assert "hyundai_isla_daw_available" in CAPABILITY_FIELDS
+
   def test_toyota_enhanced_bsm_available_field_present(self):
     assert "toyota_enhanced_bsm_available" in CAPABILITY_FIELDS
 
@@ -78,6 +84,20 @@ class TestOpaquePerBrandFlags(OpenpilotTestCase):
 
   def test_hyundai_alpha_long_available_default_false(self, caps):
     assert caps["hyundai_alpha_long_available"] is False
+
+  def test_hyundai_isla_daw_available_default_false(self, caps):
+    assert caps["hyundai_isla_daw_available"] is False
+
+  def test_hyundai_isla_daw_resolved_from_cp_sp(self):
+    c = {"brand": "hyundai", "hyundai_alpha_long_available": False, "hyundai_isla_daw_available": False}
+    cp_sp = custom.CarParamsSP.new_message(flags=CAMERA_SCC_LKAS12_FLAG)
+    _resolve_brand_capabilities(c, "", None, cp_sp)
+    assert c["hyundai_isla_daw_available"] is True
+
+    c2 = {"brand": "hyundai", "hyundai_alpha_long_available": False, "hyundai_isla_daw_available": False}
+    cp_sp_none = custom.CarParamsSP.new_message(flags=0)
+    _resolve_brand_capabilities(c2, "", None, cp_sp_none)
+    assert c2["hyundai_isla_daw_available"] is False
 
   def test_toyota_enhanced_bsm_available_default_false(self, caps):
     assert caps["toyota_enhanced_bsm_available"] is False

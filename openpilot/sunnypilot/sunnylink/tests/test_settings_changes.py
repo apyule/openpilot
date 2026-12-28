@@ -206,6 +206,8 @@ class TestSpuriousOffroadGatesDropped(OpenpilotTestCase):
 class TestNotEngagedReplacement(OpenpilotTestCase):
   @parameterized.expand([
     "AlphaLongitudinalEnabled",
+    "HyundaiMuteIslaChimes",
+    "HyundaiSuppressDawWarnings",
     "ToyotaEnforceStockLongitudinal",
     "ToyotaStopAndGoHack",
     "ToyotaEnhancedBsm",
@@ -218,3 +220,15 @@ class TestNotEngagedReplacement(OpenpilotTestCase):
     rule_types = _flatten_rule_types(item.get("enablement"))
     assert "offroad_only" not in rule_types, f"{key} still uses offroad_only"
     assert "not_engaged" in rule_types, f"{key} missing not_engaged"
+
+
+class TestHyundaiIslaDawGates(OpenpilotTestCase):
+  @parameterized.expand([
+    "HyundaiMuteIslaChimes",
+    "HyundaiSuppressDawWarnings",
+  ], names=["key"])
+  def test_hyundai_isla_daw_capability_and_cycle_gate(self, schema, key):
+    item = _find_item(schema, key)
+    assert item is not None, f"{key} not found"
+    assert item.get("needs_onroad_cycle") is True
+    assert _references_capability_field(item.get("enablement"), "hyundai_isla_daw_available")

@@ -8,14 +8,17 @@ import json
 
 from openpilot.cereal import custom, messaging
 from opendbc.car.structs import car
-from opendbc.car.hyundai.values import CAR as HYUNDAI_CAR, UNSUPPORTED_LONGITUDINAL_CAR
+from opendbc.car.hyundai.values import CAR as HYUNDAI_CAR, UNSUPPORTED_LONGITUDINAL_CAR, HyundaiFlags
 from opendbc.car.subaru.values import CAR as SUBARU_CAR, SubaruFlags
 from opendbc.car.toyota.values import CAR as TOYOTA_CAR, ToyotaFlags
+from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
 from opendbc.sunnypilot.car.interfaces import has_bsm
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.hardware import HARDWARE
+
+CAMERA_SCC_LKAS12_FLAG = getattr(HyundaiFlagsSP, "CAMERA_SCC_LKAS12", 1 << 12)
 
 
 # Wire-protocol version for the capabilities payload. Bump on breaking changes
@@ -44,6 +47,7 @@ CAPABILITY_FIELDS = (
   "device_type",
   "subaru_has_sng",
   "hyundai_alpha_long_available",
+  "hyundai_isla_daw_available",
   "toyota_enhanced_bsm_available",
   "toyota_tss2",
   "custom_model_active",
@@ -69,6 +73,7 @@ CAPABILITY_LABELS: dict[str, str] = {
   "device_type": "Device type",
   "subaru_has_sng": "Subaru Stop-and-Go available",
   "hyundai_alpha_long_available": "Hyundai Alpha Longitudinal available",
+  "hyundai_isla_daw_available": "Hyundai ISLA/DAW suppression available",
   "toyota_enhanced_bsm_available": "Toyota Enhanced BSM available",
   "toyota_tss2": "Toyota TSS2 platform",
   "custom_model_active": "Non-Default model selected",
@@ -90,6 +95,7 @@ CAR_CAPABILITY_FIELDS = (
   "has_stop_and_go",
   "subaru_has_sng",
   "hyundai_alpha_long_available",
+  "hyundai_isla_daw_available",
   "toyota_tss2",
   "toyota_enhanced_bsm_available",
 )
@@ -107,7 +113,7 @@ def _bundle_field(bundle: dict | None, key: str) -> str:
   return bundle.get(key, "") if isinstance(bundle, dict) else ""
 
 
-def _resolve_brand_capabilities(caps: dict, bundle_platform: str, CP) -> None:
+def _resolve_brand_capabilities(caps: dict, bundle_platform: str, CP, CP_SP=None) -> None:
   """Set brand-specific capabilities from bundle platform or CarParams fallback.
 
   Bundle (manual car selection) is a pre-fingerprint approximation.
@@ -120,11 +126,20 @@ def _resolve_brand_capabilities(caps: dict, bundle_platform: str, CP) -> None:
     if bundle_platform:
       try:
         unsupported = set().union(*UNSUPPORTED_LONGITUDINAL_CAR.values())
-        caps["hyundai_alpha_long_available"] = HYUNDAI_CAR[bundle_platform] not in unsupported
+        car_doc = HYUNDAI_CAR[bundle_platform]
+        caps["hyundai_alpha_long_available"] = car_doc not in unsupported
+        if CP_SP is not None and CP is not None and CP.carFingerprint == bundle_platform:
+          caps["hyundai_isla_daw_available"] = bool(CP_SP.flags & CAMERA_SCC_LKAS12_FLAG)
+        else:
+          flags = car_doc.config.flags
+          caps["hyundai_isla_daw_available"] = bool(flags & HyundaiFlags.CAMERA_SCC) and not bool(flags & HyundaiFlags.CANFD)
       except KeyError:
         cloudlog.exception(f"capabilities: unknown hyundai platform {bundle_platform!r}")
-    elif CP is not None:
-      caps["hyundai_alpha_long_available"] = bool(CP.alphaLongitudinalAvailable)
+    else:
+      if CP is not None:
+        caps["hyundai_alpha_long_available"] = bool(CP.alphaLongitudinalAvailable)
+      if CP_SP is not None:
+        caps["hyundai_isla_daw_available"] = bool(CP_SP.flags & CAMERA_SCC_LKAS12_FLAG)
 
   elif brand == "subaru":
     if bundle_platform:
@@ -223,7 +238,7 @@ def generate_capabilities(params: Params | None = None) -> dict:
   if CP is not None:
     caps["has_bsm"] = has_bsm(CP, CP_SP)
 
-  _resolve_brand_capabilities(caps, bundle_platform, CP)
+  _resolve_brand_capabilities(caps, bundle_platform, CP, CP_SP)
 
   return caps
 

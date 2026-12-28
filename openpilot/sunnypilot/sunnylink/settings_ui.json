@@ -2205,6 +2205,40 @@
               "equals": true
             }
           ]
+        },
+        {
+          "key": "HyundaiMuteIslaChimes",
+          "widget": "toggle",
+          "needs_onroad_cycle": true,
+          "title": "Mute ISLA Speed Limit Chimes",
+          "description": "Mute Intelligent Speed Limit Assist (ISLA) overspeed chimes and speed-limit change tones while keeping cluster speed-limit sign recognition active.",
+          "enablement": [
+            {
+              "type": "not_engaged"
+            },
+            {
+              "type": "capability",
+              "field": "hyundai_isla_daw_available",
+              "equals": true
+            }
+          ]
+        },
+        {
+          "key": "HyundaiSuppressDawWarnings",
+          "widget": "toggle",
+          "needs_onroad_cycle": true,
+          "title": "Suppress Driver Attention Warnings (DAW)",
+          "description": "Suppress camera-based Driver Attention Warning (DAW) swaying alerts and chimes while preserving Forward Collision Warning (FCW) and AEB chimes.",
+          "enablement": [
+            {
+              "type": "not_engaged"
+            },
+            {
+              "type": "capability",
+              "field": "hyundai_isla_daw_available",
+              "equals": true
+            }
+          ]
         }
       ]
     },
