@@ -26,6 +26,8 @@ ICMB_UNAVAILABLE_LONG_AVAILABLE = tr_noop("Disable the sunnypilot Longitudinal C
 ICMB_UNAVAILABLE_LONG_UNAVAILABLE = tr_noop("sunnypilot Longitudinal Control is the default longitudinal control for this platform.")
 
 ACC_ENABLED_DESCRIPTION = tr_noop("Enable custom Short & Long press increments for cruise speed increase/decrease.")
+CLUSTER_CRUISE_DESCRIPTION = tr_noop("Match cruise set speed and Speed Limit Assist targets to the vehicle's instrument cluster " +
+                                     "speedometer instead of true ground speed.")
 ACC_NOLONG_DESCRIPTION = tr_noop("This feature can only be used with sunnypilot longitudinal control enabled.")
 ACC_PCMCRUISE_DISABLED_DESCRIPTION = tr_noop("This feature is not supported on this platform due to vehicle limitations.")
 ONROAD_ONLY_DESCRIPTION = tr_noop("Start the vehicle to check vehicle compatibility.")
@@ -57,6 +59,11 @@ class CruiseLayout(Widget):
       description=tr("Use map data to estimate the appropriate speed to drive through turns ahead."),
       param="SmartCruiseControlMap")
 
+    self.cluster_matched_cruise_toggle = toggle_item_sp(
+      title=tr("Match Set Speed to Instrument Cluster"),
+      description="",
+      param="ClusterMatchedCruiseSpeed")
+
     self.custom_acc_toggle = toggle_item_sp(
       title=tr("Custom ACC Speed Increments"),
       description="",
@@ -86,6 +93,7 @@ class CruiseLayout(Widget):
       self.icbm_toggle,
       self.scc_v_toggle,
       self.scc_m_toggle,
+      self.cluster_matched_cruise_toggle,
       self.custom_acc_toggle,
       self.custom_acc_short_increment,
       self.custom_acc_long_increment,
@@ -103,6 +111,7 @@ class CruiseLayout(Widget):
     self._set_current_panel(PanelType.CRUISE)
     self._scroller.show_event()
     self.icbm_toggle.show_description(True)
+    self.cluster_matched_cruise_toggle.show_description(True)
     self.custom_acc_toggle.show_description(True)
 
   def _set_current_panel(self, panel: PanelType):
@@ -137,13 +146,17 @@ class CruiseLayout(Widget):
           self.icbm_toggle.show_description(True)
 
       if has_long or has_icbm:
-        self.custom_acc_toggle.action_item.set_enabled(((has_long and not ui_state.CP.pcmCruise) or has_icbm) and ui_state.is_offroad())
+        non_pcm_long = bool(has_long and not ui_state.CP.pcmCruise)
+        self.cluster_matched_cruise_toggle.action_item.set_enabled(non_pcm_long and ui_state.is_offroad())
+        self.custom_acc_toggle.action_item.set_enabled((non_pcm_long or has_icbm) and ui_state.is_offroad())
         self.scc_v_toggle.action_item.set_enabled(True)
         self.scc_m_toggle.action_item.set_enabled(True)
       else:
+        ui_state.params.remove("ClusterMatchedCruiseSpeed")
         ui_state.params.remove("CustomAccIncrementsEnabled")
         ui_state.params.remove("SmartCruiseControlVision")
         ui_state.params.remove("SmartCruiseControlMap")
+        self.cluster_matched_cruise_toggle.action_item.set_enabled(False)
         self.custom_acc_toggle.action_item.set_enabled(False)
         self.scc_v_toggle.action_item.set_enabled(False)
         self.scc_m_toggle.action_item.set_enabled(False)
@@ -152,8 +165,10 @@ class CruiseLayout(Widget):
       has_icbm = has_long = False
       self.icbm_toggle.action_item.set_enabled(False)
       self.icbm_toggle.set_description(tr(ONROAD_ONLY_DESCRIPTION))
+      self.cluster_matched_cruise_toggle.action_item.set_enabled(False)
 
     show_custom_acc_desc = False
+    show_cluster_cruise_desc = False
 
     if ui_state.is_offroad():
       new_custom_acc_desc = tr(ONROAD_ONLY_DESCRIPTION)
@@ -169,6 +184,26 @@ class CruiseLayout(Widget):
         new_custom_acc_desc = tr(ACC_NOLONG_DESCRIPTION)
         show_custom_acc_desc = True
         self.custom_acc_toggle.action_item.set_state(False)
+
+    if ui_state.CP is None or ui_state.CP_SP is None:
+      new_cluster_cruise_desc = tr(ONROAD_ONLY_DESCRIPTION)
+      show_cluster_cruise_desc = True
+    elif has_long:
+      if ui_state.CP.pcmCruise:
+        new_cluster_cruise_desc = tr(ACC_PCMCRUISE_DISABLED_DESCRIPTION)
+        show_cluster_cruise_desc = True
+        self.cluster_matched_cruise_toggle.action_item.set_state(False)
+      else:
+        new_cluster_cruise_desc = tr(CLUSTER_CRUISE_DESCRIPTION)
+    else:
+      new_cluster_cruise_desc = tr(ACC_NOLONG_DESCRIPTION)
+      show_cluster_cruise_desc = True
+      self.cluster_matched_cruise_toggle.action_item.set_state(False)
+
+    if self.cluster_matched_cruise_toggle.description != new_cluster_cruise_desc:
+      self.cluster_matched_cruise_toggle.set_description(new_cluster_cruise_desc)
+      if show_cluster_cruise_desc:
+        self.cluster_matched_cruise_toggle.show_description(True)
 
     if self.custom_acc_toggle.description != new_custom_acc_desc:
       self.custom_acc_toggle.set_description(new_custom_acc_desc)

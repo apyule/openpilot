@@ -256,6 +256,9 @@ class UIStateSP:
       self.params.remove("SmartCruiseControlVision")
       self.params.remove("SmartCruiseControlMap")
 
+    if not has_long or (CP is not None and CP.pcmCruise):
+      self.params.remove("ClusterMatchedCruiseSpeed")
+
 
 class DeviceSP:
   def __init__(self):

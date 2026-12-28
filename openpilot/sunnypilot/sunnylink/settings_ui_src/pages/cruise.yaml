@@ -44,6 +44,19 @@ sections:
         type: capability
         field: has_longitudinal_control
         equals: true
+  - key: ClusterMatchedCruiseSpeed
+    widget: toggle
+    title: Match Set Speed to Instrument Cluster
+    description: Match cruise set speed and Speed Limit Assist targets to the vehicle's instrument cluster speedometer
+      instead of true ground speed.
+    enablement:
+    - $ref: '#/macros/offroad'
+    - $ref: '#/macros/longitudinal'
+    - type: not
+      condition:
+        type: capability
+        field: pcm_cruise
+        equals: true
 - id: custom_acc_increments
   title: Custom ACC Speed Intervals
   description: ''

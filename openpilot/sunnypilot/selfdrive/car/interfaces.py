@@ -85,6 +85,9 @@ def _cleanup_unsupported_params(CP: structs.CarParams, CP_SP: structs.CarParamsS
     params.remove("SmartCruiseControlVision")
     params.remove("SmartCruiseControlMap")
 
+  if not CP.openpilotLongitudinalControl or CP.pcmCruise:
+    params.remove("ClusterMatchedCruiseSpeed")
+
   set_speed_limit_assist_availability(CP, CP_SP, params)
 
 

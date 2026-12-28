@@ -3,6 +3,8 @@ import numpy as np
 
 from opendbc.car.structs import car
 from openpilot.common.constants import CV
+from openpilot.common.filter_simple import FirstOrderFilter
+from openpilot.common.realtime import DT_CTRL
 from openpilot.sunnypilot.selfdrive.car.cruise_ext import VCruiseHelperSP
 
 
@@ -14,6 +16,10 @@ V_CRUISE_MAX = 145
 V_CRUISE_UNSET = 255
 V_CRUISE_INITIAL = 40
 IMPERIAL_INCREMENT = round(CV.MPH_TO_KPH, 1)  # round here to avoid rounding errors incrementing set speed
+
+CLUSTER_OFFSET_RC = 3.0
+CLUSTER_OFFSET_MIN_SPEED = 5.0  # m/s (18 km/h)
+CLUSTER_OFFSET_CLAMP_KPH = (-5.0, 10.0)
 
 ButtonEvent = car.CarState.ButtonEvent
 ButtonType = car.CarState.ButtonEvent.Type
@@ -35,15 +41,44 @@ class VCruiseHelper(VCruiseHelperSP):
     self.v_cruise_kph = V_CRUISE_UNSET
     self.v_cruise_cluster_kph = V_CRUISE_UNSET
     self.v_cruise_kph_last = 0
+    self.v_cruise_cluster_kph_last = 0
+    self.cluster_offset_filter = FirstOrderFilter(0.0, CLUSTER_OFFSET_RC, DT_CTRL, initialized=False)
     self.button_timers = {ButtonType.decelCruise: 0, ButtonType.accelCruise: 0}
     self.button_change_states = {btn: {"standstill": False, "enabled": False} for btn in self.button_timers}
 
   @property
+  def _use_cluster_offset(self) -> bool:
+    return bool(self.cluster_matched_cruise and not self.CP.pcmCruise)
+
+  @property
   def v_cruise_initialized(self):
-    return self.v_cruise_kph != V_CRUISE_UNSET
+    target = self.v_cruise_cluster_kph if self._use_cluster_offset else self.v_cruise_kph
+    return target != V_CRUISE_UNSET
+
+  @property
+  def cluster_offset_kph(self) -> float:
+    return float(self.cluster_offset_filter.x) if (self._use_cluster_offset and self.cluster_offset_filter.initialized) else 0.0
+
+  def _update_cluster_offset_kph(self, CS) -> None:
+    if not self._use_cluster_offset:
+      self.cluster_offset_filter.initialized = False
+      self.cluster_offset_filter.x = 0.0
+      return
+
+    if CS.vEgo > CLUSTER_OFFSET_MIN_SPEED and CS.vEgoCluster > 0.0 and not CS.standstill:
+      raw_offset_kph = float(np.clip((CS.vEgoCluster - CS.vEgo) * CV.MS_TO_KPH, *CLUSTER_OFFSET_CLAMP_KPH))
+      self.cluster_offset_filter.update(raw_offset_kph)
+      self.cluster_offset_filter.x = float(np.clip(self.cluster_offset_filter.x, *CLUSTER_OFFSET_CLAMP_KPH))
+
+  def _sync_v_cruise_from_cluster(self) -> None:
+    if self.v_cruise_cluster_kph in (V_CRUISE_UNSET, -1):
+      self.v_cruise_kph = self.v_cruise_cluster_kph
+    else:
+      self.v_cruise_kph = float(np.clip(round(self.v_cruise_cluster_kph - self.cluster_offset_kph, 2), V_CRUISE_MIN, V_CRUISE_MAX))
 
   def update_v_cruise(self, CS, enabled, is_metric):
     self.v_cruise_kph_last = self.v_cruise_kph
+    self.v_cruise_cluster_kph_last = self.v_cruise_cluster_kph
 
     self.get_minimum_set_speed(is_metric)
 
@@ -52,9 +87,13 @@ class VCruiseHelper(VCruiseHelperSP):
     if CS.cruiseState.available:
       if not self.CP.pcmCruise or (not self.CP_SP.pcmCruiseSpeed and _enabled):
         # if stock cruise is completely disabled, then we can use our own set speed logic
+        self._update_cluster_offset_kph(CS)
         self._update_v_cruise_non_pcm(CS, _enabled, is_metric)
         self.update_speed_limit_assist_v_cruise_non_pcm()
-        self.v_cruise_cluster_kph = self.v_cruise_kph
+        if self._use_cluster_offset:
+          self._sync_v_cruise_from_cluster()
+        else:
+          self.v_cruise_cluster_kph = self.v_cruise_kph
       else:
         self.v_cruise_kph = CS.cruiseState.speed * CV.MS_TO_KPH
         self.v_cruise_cluster_kph = CS.cruiseState.speedCluster * CV.MS_TO_KPH
@@ -114,16 +153,29 @@ class VCruiseHelper(VCruiseHelperSP):
       return
 
     long_press, v_cruise_delta = VCruiseHelperSP.update_v_cruise_delta(self, long_press, v_cruise_delta)
-    if long_press and self.v_cruise_kph % v_cruise_delta != 0:  # partial interval
-      self.v_cruise_kph = CRUISE_NEAREST_FUNC[button_type](self.v_cruise_kph / v_cruise_delta) * v_cruise_delta
+    if self._use_cluster_offset:
+      if long_press and self.v_cruise_cluster_kph % v_cruise_delta != 0:  # partial interval
+        self.v_cruise_cluster_kph = CRUISE_NEAREST_FUNC[button_type](self.v_cruise_cluster_kph / v_cruise_delta) * v_cruise_delta
+      else:
+        self.v_cruise_cluster_kph += v_cruise_delta * CRUISE_INTERVAL_SIGN[button_type]
+
+      # If set is pressed while overriding, clip cruise speed to minimum of vEgoCluster
+      if CS.gasPressed and button_type in (ButtonType.decelCruise, ButtonType.setCruise):
+        v_ego_cluster = CS.vEgoCluster if CS.vEgoCluster > 0 else CS.vEgo
+        self.v_cruise_cluster_kph = max(self.v_cruise_cluster_kph, v_ego_cluster * CV.MS_TO_KPH)
+
+      self.v_cruise_cluster_kph = float(np.clip(round(self.v_cruise_cluster_kph, 1), self.v_cruise_min, V_CRUISE_MAX))
     else:
-      self.v_cruise_kph += v_cruise_delta * CRUISE_INTERVAL_SIGN[button_type]
+      if long_press and self.v_cruise_kph % v_cruise_delta != 0:  # partial interval
+        self.v_cruise_kph = CRUISE_NEAREST_FUNC[button_type](self.v_cruise_kph / v_cruise_delta) * v_cruise_delta
+      else:
+        self.v_cruise_kph += v_cruise_delta * CRUISE_INTERVAL_SIGN[button_type]
 
-    # If set is pressed while overriding, clip cruise speed to minimum of vEgo
-    if CS.gasPressed and button_type in (ButtonType.decelCruise, ButtonType.setCruise):
-      self.v_cruise_kph = max(self.v_cruise_kph, CS.vEgo * CV.MS_TO_KPH)
+      # If set is pressed while overriding, clip cruise speed to minimum of vEgo
+      if CS.gasPressed and button_type in (ButtonType.decelCruise, ButtonType.setCruise):
+        self.v_cruise_kph = max(self.v_cruise_kph, CS.vEgo * CV.MS_TO_KPH)
 
-    self.v_cruise_kph = np.clip(round(self.v_cruise_kph, 1), self.v_cruise_min, V_CRUISE_MAX)
+      self.v_cruise_kph = np.clip(round(self.v_cruise_kph, 1), self.v_cruise_min, V_CRUISE_MAX)
 
   def update_button_timers(self, CS, enabled):
     # increment timer for buttons still pressed
@@ -140,6 +192,16 @@ class VCruiseHelper(VCruiseHelperSP):
   def initialize_v_cruise(self, CS, initial_speed: int) -> None:
     # initializing is handled by the PCM
     if self.CP.pcmCruise:
+      return
+
+    if self._use_cluster_offset:
+      self._update_cluster_offset_kph(CS)
+      if any(b.type in (ButtonType.accelCruise, ButtonType.resumeCruise) for b in CS.buttonEvents) and self.v_cruise_initialized:
+        self.v_cruise_cluster_kph = self.v_cruise_cluster_kph_last
+      else:
+        v_ego_ref = CS.vEgoCluster if CS.vEgoCluster > 0 else CS.vEgo
+        self.v_cruise_cluster_kph = float(int(round(np.clip(max(v_ego_ref * CV.MS_TO_KPH, initial_speed), V_CRUISE_INITIAL, V_CRUISE_MAX))))
+      self._sync_v_cruise_from_cluster()
       return
 
     if any(b.type in (ButtonType.accelCruise, ButtonType.resumeCruise) for b in CS.buttonEvents) and self.v_cruise_initialized:
