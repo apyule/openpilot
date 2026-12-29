@@ -7,10 +7,13 @@ See the LICENSE.md file in the root directory for more details.
 
 from openpilot.cereal import messaging, custom
 from opendbc.car import structs
+from opendbc.car.interfaces import ACCEL_MIN
 from openpilot.common.constants import CV
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
+from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAlertsHelper
+from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.map_controller import TARGET_ACCEL as SCC_MAP_TARGET_ACCEL
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.smart_cruise_control import SmartCruiseControl
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver
@@ -29,6 +32,23 @@ class NoCurveSpeed:
     return 0.0
 
 
+class AccelBoostSP:
+  def __init__(self, accel_boost: AccelBoost, scc: SmartCruiseControl):
+    self._accel_boost = accel_boost
+    self._scc = scc
+
+  def __getattr__(self, name: str):
+    return getattr(self._accel_boost, name)
+
+  def reset(self) -> None:
+    self._accel_boost.reset()
+
+  def update(self, sm: messaging.SubMaster, output_a_target_e2e: float, curve_offset: float) -> float:
+    if curve_offset == 0.0 and (self._scc.vision.is_active or self._scc.map.is_active):
+      curve_offset = -1.0
+    return self._accel_boost.update(sm, output_a_target_e2e, curve_offset)
+
+
 class LongitudinalPlannerSP:
   dt: float
 
@@ -45,6 +65,7 @@ class LongitudinalPlannerSP:
 
     self.output_v_target = 0.
     self.output_a_target = 0.
+    self.sp_a_target = 0.
     self.stop_hold = StopHold()
 
   # LongitudinalPlanner assigns this every frame: a release shorter than the debounce keeps the stop
@@ -56,7 +77,8 @@ class LongitudinalPlannerSP:
   def output_should_stop(self, should_stop: bool) -> None:
     self.stop_hold.update(should_stop)
 
-  def update_targets(self, sm: messaging.SubMaster, v_ego: float, a_ego: float, v_cruise: float) -> tuple[float, float]:
+  def update_targets(self, sm: messaging.SubMaster, v_ego: float, a_ego: float,
+                     v_cruise: float, a_cruise_min: float = -0.5) -> tuple[float, float]:
     CS = sm['carState']
     v_cruise_cluster_kph = min(CS.vCruiseCluster, V_CRUISE_MAX)
     v_cruise_cluster = v_cruise_cluster_kph * CV.KPH_TO_MS
@@ -83,8 +105,21 @@ class LongitudinalPlannerSP:
     }
 
     self.source = min(targets, key=lambda k: targets[k][0])
-    self.output_v_target, self.output_a_target = targets[self.source]
-    return self.output_v_target, self.output_a_target
+    self.output_v_target, self.sp_a_target = targets[self.source]
+
+    if sm['controlsState'].forceDecel:
+      return v_cruise, a_cruise_min
+
+    v_cruise_target = self.output_v_target
+    if self.source == LongitudinalPlanSource.sccVision:
+      if self.sp_a_target < 0.0:
+        a_cruise_min = max(self.sp_a_target, ACCEL_MIN)
+      else:
+        v_cruise_target = min(v_cruise_target, v_ego + self.sp_a_target)
+    elif self.source in (LongitudinalPlanSource.sccMap, LongitudinalPlanSource.speedLimitAssist):
+      a_cruise_min = min(a_cruise_min, SCC_MAP_TARGET_ACCEL)
+
+    return v_cruise_target, a_cruise_min
 
   def _update_curve_speed(self) -> None:
     # with Smart Cruise Control vision on, curve slowdown is its job, not upstream's e2e curve offset
@@ -92,8 +127,14 @@ class LongitudinalPlannerSP:
     if scc_curves != isinstance(self.curve_speed, NoCurveSpeed):
       self.curve_speed = NoCurveSpeed() if scc_curves else CurveSpeed(self.dt)
 
+  def _update_accel_boost(self) -> None:
+    # NoCurveSpeed zeroes curve_offset, so gate AccelBoost off when SCC is actively slowing for a curve
+    if not isinstance(self.accel_boost, AccelBoostSP):
+      self.accel_boost = AccelBoostSP(self.accel_boost, self.scc)
+
   def update(self, sm: messaging.SubMaster) -> None:
     self._update_curve_speed()
+    self._update_accel_boost()
 
     self.events_sp.clear()
     self.e2e_alerts_helper.update(sm, self.events_sp)
