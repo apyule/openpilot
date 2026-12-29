@@ -16,7 +16,11 @@ from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.car.cruise import V_CRUISE_UNSET
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control import MIN_V
-from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.vision_controller import SmartCruiseControlVision, _ENTERING_PRED_LAT_ACC_TH
+from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.vision_controller import (
+  SmartCruiseControlVision,
+  _ENTERING_MAX_DECEL,
+  _ENTERING_PRED_LAT_ACC_TH,
+)
 from openpilot.common.test import OpenpilotTestCase
 
 VisionState = custom.LongitudinalPlanSP.SmartCruiseControl.VisionState
@@ -206,4 +210,85 @@ class TestSmartCruiseControlVision(OpenpilotTestCase):
       assert self.scc_v.max_pred_lat_acc < th
       assert self.scc_v.state == VisionState.enabled
 
-  # TODO-SP: mock modelV2 data to test other states
+  def test_horizon_deceleration_does_not_mask_sharp_curve(self):
+    """When an E2E model predicts slowing inside a sharp turn ahead, SCC-V should still see the curve at current entry speed."""
+    n = len(ModelConstants.T_IDXS)
+    v_entry = 10.0  # m/s (36 km/h)
+    v_corner = 4.0  # m/s (14.4 km/h) predicted by model inside the R=16.7m (k=0.06) turn
+    k_corner = 0.06
+
+    mdl = generate_modelV2()
+    vel_x = np.linspace(v_entry, v_corner, n)
+    curv = np.zeros(n)
+    curv[n // 2:] = k_corner
+    mdl.modelV2.velocity.x = [float(v) for v in vel_x]
+    mdl.modelV2.orientationRate.z = [float(c * v) for c, v in zip(curv, vel_x, strict=True)]
+    mdl.modelV2.position.x = [float(x) for x in np.linspace(0.0, 45.0, n)]
+    self.sm["modelV2"] = mdl.modelV2
+    self.sm["controlsState"].curvature = 0.0
+
+    # 1st update: disabled -> enabled; 2nd update: enabled -> entering
+    self.scc_v.update(self.sm, True, False, v_entry, 0.0, 15.0)
+    self.scc_v.update(self.sm, True, False, v_entry, 0.0, 15.0)
+
+    assert self.scc_v.state == VisionState.entering
+    # Raw oz * vx in the corner would have been 0.06 * 16 = 0.96 (< 1.1 abort threshold),
+    # whereas compensated entry-speed lateral acceleration reflects 0.06 * 10^2 = 6.0 m/s^2.
+    assert np.isclose(self.scc_v.max_pred_lat_acc, k_corner * v_entry ** 2, rtol=1e-2)
+    assert self.scc_v.output_a_target < -1.0
+    assert self.scc_v.output_a_target >= _ENTERING_MAX_DECEL
+    assert self.scc_v.output_v_target >= MIN_V
+
+  def test_kinematic_overshoot_braking_vs_gentle_curve(self):
+    n = len(ModelConstants.T_IDXS)
+    v_ego = 14.0  # m/s (~50.4 km/h)
+    self.sm["controlsState"].curvature = 0.0
+
+    # Gentle curve far ahead (pred lat accel ~ 1.8 m/s^2 < 2.0 m/s^2): smooth decel only
+    mdl_gentle = generate_modelV2()
+    mdl_gentle.modelV2.velocity.x = [v_ego for _ in range(n)]
+    mdl_gentle.modelV2.orientationRate.z = [1.8 / v_ego for _ in range(n)]
+    mdl_gentle.modelV2.position.x = [float(v_ego * t) for t in ModelConstants.T_IDXS]
+    self.sm["modelV2"] = mdl_gentle.modelV2
+
+    self.scc_v.update(self.sm, True, False, v_ego, 0.0, 16.0)
+    self.scc_v.update(self.sm, True, False, v_ego, 0.0, 16.0)
+    gentle_a = self.scc_v.output_a_target
+    assert -0.5 < gentle_a < -0.2
+
+    # Sharp 90-deg curve 28 m ahead (k = 0.07 m^-1 -> pred lat accel = 13.7 m/s^2): kinematic decel engages
+    mdl_sharp = generate_modelV2()
+    mdl_sharp.modelV2.velocity.x = [v_ego for _ in range(n)]
+    oz = [0.0 if (v_ego * t) < 28.0 else (0.07 * v_ego) for t in ModelConstants.T_IDXS]
+    mdl_sharp.modelV2.orientationRate.z = [float(z) for z in oz]
+    mdl_sharp.modelV2.position.x = [float(v_ego * t) for t in ModelConstants.T_IDXS]
+    self.sm["modelV2"] = mdl_sharp.modelV2
+
+    self.scc_v.update(self.sm, True, False, v_ego, 0.0, 16.0)
+    sharp_a = self.scc_v.output_a_target
+    assert sharp_a < -1.2
+    assert sharp_a >= _ENTERING_MAX_DECEL
+    assert self.scc_v.output_v_target >= MIN_V
+
+  def test_decreasing_radius_spiral_continues_kinematic_braking_in_turning_state(self):
+    """Entering a spiral curve where current_lat_acc crosses turning threshold must not drop braking before tight apex."""
+    n = len(ModelConstants.T_IDXS)
+    v_ego = 12.5  # m/s (45 km/h)
+    # Outer spiral entry already at k=0.013 -> current_lat_acc = 2.03 >= _TURNING_LAT_ACC_TH (1.9)
+    self.sm["controlsState"].curvature = 0.013
+    # Tightening to k=0.035 (R=28.5m) 18 m ahead -> pred_lat_acc = 5.47 m/s^2
+    mdl = generate_modelV2()
+    pos_x = [float(v_ego * t) for t in ModelConstants.T_IDXS]
+    mdl.modelV2.position.x = pos_x
+    mdl.modelV2.position.t = [float(t) for t in ModelConstants.T_IDXS]
+    mdl.modelV2.velocity.x = [v_ego for _ in range(n)]
+    mdl.modelV2.orientationRate.z = [0.013 * v_ego if x < 18.0 else 0.035 * v_ego for x in pos_x]
+    self.sm["modelV2"] = mdl.modelV2
+
+    self.scc_v.update(self.sm, True, False, v_ego, 0.0, 16.0)  # disabled -> enabled
+    self.scc_v.update(self.sm, True, False, v_ego, 0.0, 16.0)  # enabled -> entering
+    self.scc_v.update(self.sm, True, False, v_ego, 0.0, 16.0)  # entering -> turning
+    assert self.scc_v.state == VisionState.turning
+    # Without kinematic override in turning state, decel would be capped at -0.4 m/s^2
+    assert self.scc_v.output_a_target < -1.2
+    assert self.scc_v.output_a_target >= _ENTERING_MAX_DECEL
