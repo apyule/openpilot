@@ -72,4 +72,52 @@ class TestSmartCruiseControlMap(OpenpilotTestCase):
 
     self.assertAlmostEqual(self.scc_m.v_target, 24.0, delta=24.0 * 1e-6)
 
-  # TODO-SP: mock data from modelV2 to test other states
+  def test_passed_behind_waypoint_and_sticky_lock_released(self):
+    """Waypoints behind current travel bearing must not hold low speed after exiting an intersection."""
+    behind_lon_deg = (-25.0 / R) * (180.0 / math.pi)  # 25 m West (behind eastbound car)
+    ahead_lon_deg = (350.0 / R) * (180.0 / math.pi)   # 350 m East (far ahead)
+    self.mem_params.put("MapTargetVelocities", json.dumps([
+      {"latitude": 0.0, "longitude": behind_lon_deg, "velocity": 6.0},
+      {"latitude": 0.0, "longitude": ahead_lon_deg, "velocity": 22.0},
+    ]), block=True)
+
+    gps = SimpleNamespace(latitude=0.0, longitude=0.0, bearingDeg=90.0, hasFix=True)
+    self.sm.__getitem__.side_effect = lambda k: gps
+
+    self.scc_m.update(self.sm, True, False, 15.0, 0.0, 20.0)
+    self.scc_m.update(self.sm, True, False, 15.0, 0.0, 20.0)
+    assert not self.scc_m.is_active
+    assert self.scc_m.output_v_target == V_CRUISE_UNSET
+
+  def test_vision_suppresses_straight_through_osm_junction_but_keeps_real_curves(self):
+    """When modelV2 sees a straight path well past an OSM junction with no blinker, suppress false slowdown."""
+    junction_lon_deg = (80.0 / R) * (180.0 / math.pi)
+    self.mem_params.put("MapTargetVelocities",
+                        json.dumps([{"latitude": 0.0, "longitude": junction_lon_deg, "velocity": 9.0}]), block=True)
+
+    gps = SimpleNamespace(latitude=0.0, longitude=0.0, bearingDeg=90.0, hasFix=True)
+    cs = SimpleNamespace(leftBlinker=False, rightBlinker=False)
+    straight_mdl = SimpleNamespace(
+      position=SimpleNamespace(x=[0.0, 75.0, 160.0]),
+      velocity=SimpleNamespace(x=[25.0, 25.0, 25.0]),
+      orientationRate=SimpleNamespace(z=[0.002, 0.003, 0.003]),  # pred_lat_acc ~ 0.075 m/s^2
+      action=SimpleNamespace(desiredAcceleration=0.05),
+    )
+    self.sm.__getitem__.side_effect = lambda k: {'carState': cs, 'modelV2': straight_mdl}.get(k, gps)
+
+    # 1. Dead-straight vision past 80 m junction (160 m reach) with no blinker -> suppressed
+    self.scc_m.update(self.sm, True, False, 25.0, 0.0, 28.0)
+    self.scc_m.update(self.sm, True, False, 25.0, 0.0, 28.0)
+    assert not self.scc_m.is_active
+
+    # 2. Driver turns blinker on to actually take the side road -> SCC-M engages
+    cs.leftBlinker = True
+    self.scc_m.update(self.sm, True, False, 25.0, 0.0, 28.0)
+    assert self.scc_m.is_active
+    self.assertAlmostEqual(self.scc_m.output_v_target, 9.0, delta=1e-5)
+
+    # 3. Blinker off, but vision sees real curve ahead (pred_lat_acc = 2.0 m/s^2) -> SCC-M stays engaged
+    cs.leftBlinker = False
+    straight_mdl.orientationRate.z = [0.01, 0.08, 0.08]
+    self.scc_m.update(self.sm, True, False, 25.0, 0.0, 28.0)
+    assert self.scc_m.is_active
