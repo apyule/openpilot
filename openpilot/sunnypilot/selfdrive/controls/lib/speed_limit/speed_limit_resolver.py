@@ -19,6 +19,8 @@ from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Polic
 SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
 
 ALL_SOURCES = tuple(SpeedLimitSource.schema.enumerants.values())
+STALE_CAR_LIMIT_MAX_DIST = 1500.0  # m before an unchanged lower car-camera sign expires against a higher map limit
+STALE_CAR_LIMIT_OVERSPEED_TH = 5.0  # m/s (~18 km/h) above lower car limit indicating temporary sign zone has ended
 
 
 class SpeedLimitResolver:
@@ -73,6 +75,10 @@ class SpeedLimitResolver:
     self.speed_limit_final = 0.
     self.speed_limit_final_last = 0.
     self.speed_limit_offset = 0.
+    self._prev_car_limit = 0.
+    self._prev_map_limit = 0.
+    self._car_limit_unchanged_dist = 0.
+    self._car_limit_stale = False
 
   def update_speed_limit_states(self) -> None:
     self.speed_limit_final = self.speed_limit + self.speed_limit_offset
@@ -162,15 +168,42 @@ class SpeedLimitResolver:
       return SpeedLimitSource.none
 
     sources_with_limits = [(s, limit) for s, limit in [(s, self.limit_solutions[s]) for s in sources_for_policy] if limit > 0.]
+    if self._car_limit_stale and self.limit_solutions.get(SpeedLimitSource.map, 0.) > 0.:
+      sources_with_limits = [(s, limit) for s, limit in sources_with_limits if s != SpeedLimitSource.car]
     if sources_with_limits:
       return min(sources_with_limits, key=lambda x: x[1])[0]
 
     return SpeedLimitSource.none
 
+  def _update_car_limit_freshness(self) -> None:
+    car_lim = self.limit_solutions.get(SpeedLimitSource.car, 0.)
+    map_lim = self.limit_solutions.get(SpeedLimitSource.map, 0.)
+
+    if car_lim <= 0. or car_lim != self._prev_car_limit:
+      self._car_limit_unchanged_dist = 0.
+      self._car_limit_stale = False
+    elif map_lim > car_lim:
+      # Expire latched lower car-camera limits (e.g. temporary roadwork signs with text-only end signs)
+      # when map transitions upward into a new speed zone or after cruising well above the latched sign for 1.5 km.
+      if self._prev_map_limit > 0. and map_lim > self._prev_map_limit:
+        self._car_limit_stale = True
+      elif self.v_ego > car_lim + STALE_CAR_LIMIT_OVERSPEED_TH:
+        self._car_limit_unchanged_dist += max(self.v_ego, 0.) * DT_MDL
+        if self._car_limit_unchanged_dist >= STALE_CAR_LIMIT_MAX_DIST:
+          self._car_limit_stale = True
+    else:
+      self._car_limit_unchanged_dist = 0.
+      self._car_limit_stale = False
+
+    self._prev_car_limit = car_lim
+    if map_lim > 0.:
+      self._prev_map_limit = map_lim
+
   def _resolve_limit_sources(self, sm: messaging.SubMaster) -> tuple[float, float, custom.LongitudinalPlanSP.SpeedLimit.Source]:
     """Get limit solutions from each data source"""
     self._get_from_car_state(sm)
     self._get_from_map_data(sm)
+    self._update_car_limit_freshness()
 
     source = self._get_source_solution_according_to_policy()
     speed_limit = self.limit_solutions[source] if source else 0.

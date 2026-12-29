@@ -145,3 +145,33 @@ class TestSpeedLimitResolverValidation(OpenpilotTestCase):
     resolver._get_from_map_data(sm_mock)
     assert resolver.limit_solutions[SpeedLimitSource.map] == 0.
     assert resolver.distance_solutions[SpeedLimitSource.map] == 0.
+
+  def test_combined_expires_stale_lower_car_limit_on_map_increase_or_distance(self, resolver_class, mocker):
+    resolver = resolver_class()
+    resolver.params.put("SpeedLimitPolicy", int(Policy.combined), block=True)
+    resolver.policy = Policy.combined
+    sm_mock = setup_sm_mock(mocker)
+    sm_mock['carStateSP'].speedLimit = 11.11  # 40 km/h latched temporary sign
+    sm_mock['liveMapDataSP'].speedLimit = 16.67  # 60 km/h
+
+    # Fresh car limit takes priority in Combined policy (min(40, 60) = 40)
+    resolver.update(16.67, sm_mock)
+    assert resolver.speed_limit == 11.11
+    assert resolver.source == SpeedLimitSource.car
+
+    # Map increases 60 -> 100 km/h while car stays latched at 40 -> stale car limit yields to map
+    sm_mock['liveMapDataSP'].speedLimit = 27.78
+    resolver.update(22.0, sm_mock)
+    assert resolver.speed_limit == 27.78
+    assert resolver.source == SpeedLimitSource.map
+
+    # Fresh new car sign (80 km/h) re-activates car source immediately, then expires after >1.5 km well above sign
+    sm_mock['carStateSP'].speedLimit = 22.22
+    resolver.update(27.78, sm_mock)
+    assert resolver.speed_limit == 22.22
+    assert resolver.source == SpeedLimitSource.car
+
+    for _ in range(1200):  # 60s at 28 m/s = 1680 m > 1500 m
+      resolver.update(28.0, sm_mock)
+    assert resolver.speed_limit == 27.78
+    assert resolver.source == SpeedLimitSource.map

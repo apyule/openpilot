@@ -355,3 +355,80 @@ class TestButtonStateTrackerSLAIntegration(OpenpilotTestCase):
     self.sla.update_buttons(self.tracker.release_toggle)
     time.sleep(CRUISE_BUTTON_CONFIRM_HOLD + 0.1)
     assert not self.sla._get_button_release(req_plus=True, req_minus=False)
+
+  def test_non_pcm_long_never_auto_changes_and_confirms_with_single_button_push(self) -> None:
+    """Non-PCM openpilot longitudinal (e.g. Hyundai) must never auto-change speed on limit changes above CST."""
+    from opendbc.car.hyundai.values import CAR as HYUNDAI
+    from openpilot.selfdrive.car.cruise import VCruiseHelper
+
+    self.params.put_bool("IsMetric", True, block=True)
+    hyundai_car = HYUNDAI.HYUNDAI_ELANTRA_HEV_2024
+    CarInterface = interfaces[hyundai_car]
+    CP = CarInterface.get_non_essential_params(hyundai_car)
+    CP.openpilotLongitudinalControl = True
+    CP.pcmCruise = False
+    CP_SP = CarInterface.get_non_essential_params_sp(CP, hyundai_car)
+    sla = SpeedLimitAssist(CP, CP_SP)
+    vc_helper = VCruiseHelper(CP, CP_SP)
+    vc_helper.v_cruise_cluster_kph = 100.0
+    vc_helper.v_cruise_kph = 100.0
+    events_sp = EventsSP()
+
+    lim_100 = 100.0 * CV.KPH_TO_MS
+    lim_80 = 80.0 * CV.KPH_TO_MS
+
+    # Engage matched at 100 km/h -> becomes active at 100 km/h
+    for _ in range(int(1.0 / DT_MDL)):
+      sla.update(True, False, lim_100, 0.0, vc_helper.v_cruise_cluster_kph * CV.KPH_TO_MS,
+                 lim_100, lim_100, True, 0.0, events_sp)
+    assert sla.state == SpeedLimitAssistState.active
+
+    # Limit drops 100 -> 80 km/h (both >= 80 km/h CST): must NOT auto-change, must enter preActive
+    sla.update(True, False, lim_100, 0.0, vc_helper.v_cruise_cluster_kph * CV.KPH_TO_MS,
+               lim_80, lim_80, True, 0.0, events_sp)
+    assert sla.state == SpeedLimitAssistState.preActive
+    assert not sla.is_active
+    assert sla.output_v_target == V_CRUISE_UNSET
+
+    # Build LP_SP message in preActive: VCruiseHelper must keep v_cruise_cluster_kph at 100.0
+    lp_sp = custom.LongitudinalPlanSP.new_message()
+    lp_sp.speedLimit.resolver.speedLimitValid = True
+    lp_sp.speedLimit.resolver.speedLimitFinalLast = lim_80
+    lp_sp.speedLimit.assist.state = sla.state
+    vc_helper.update_speed_limit_assist(True, lp_sp)
+    cs_idle = self._make_cs()
+    cs_idle.cruiseState.available = True
+    cs_idle.cruiseState.enabled = True
+    vc_helper.update_v_cruise(cs_idle, True, True)
+    assert vc_helper.v_cruise_cluster_kph == 100.0
+
+    # Single '-' button tap during preActive confirms jump 100 -> 80 km/h
+    cs_press = self._make_cs([ButtonEvent(type=ButtonType.decelCruise, pressed=True)])
+    cs_press.cruiseState.available = True
+    cs_press.cruiseState.enabled = True
+    self.tracker.update(cs_press)
+    vc_helper.update_v_cruise(cs_press, True, True)
+
+    cs_release = self._make_cs([ButtonEvent(type=ButtonType.decelCruise, pressed=False)])
+    cs_release.cruiseState.available = True
+    cs_release.cruiseState.enabled = True
+    self.tracker.update(cs_release)
+    vc_helper.update_v_cruise(cs_release, True, True)
+    # Normal -1 km/h decrement is suppressed during SLA confirmation
+    assert vc_helper.v_cruise_cluster_kph == 100.0
+
+    sla.update_buttons(self.tracker.release_toggle)
+    sla.update(True, False, lim_100, 0.0, vc_helper.v_cruise_cluster_kph * CV.KPH_TO_MS,
+               lim_80, lim_80, True, 0.0, events_sp)
+    assert sla.state == SpeedLimitAssistState.active
+
+    lp_sp.speedLimit.assist.state = sla.state
+    vc_helper.update_speed_limit_assist(True, lp_sp)
+    vc_helper.update_v_cruise(cs_idle, True, True)
+    assert vc_helper.v_cruise_cluster_kph == 80.0
+
+    # Limit rises 80 -> 100 km/h: again must enter preActive (no auto speed increase) until single '+' push
+    sla.update(True, False, lim_80, 0.0, vc_helper.v_cruise_cluster_kph * CV.KPH_TO_MS,
+               lim_100, lim_100, True, 0.0, events_sp)
+    assert sla.state == SpeedLimitAssistState.preActive
+    assert sla.output_v_target == V_CRUISE_UNSET
